@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -23,8 +24,21 @@ type HTTPResponse struct {
 	Body       string
 }
 
+type Server struct {
+	directory string
+}
+
 func main() {
 	fmt.Println("Starting HTTP server on port 4221...")
+
+	var directory string
+	if len(os.Args) > 1 && os.Args[1] == "--directory" && len(os.Args) > 2 {
+		directory = os.Args[2]
+	} else {
+		directory = "." // default to current directory
+	}
+
+	server := &Server{directory: directory}
 
 	listener, err := net.Listen("tcp", "0.0.0.0:4221")
 	if err != nil {
@@ -40,11 +54,11 @@ func main() {
 			continue
 		}
 
-		go handleConnection(conn)
+		go server.handleConnection(conn)
 	}
 }
 
-func handleConnection(conn net.Conn) {
+func (s *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 	fmt.Printf("Connection established with %s\n", conn.RemoteAddr())
 
@@ -55,7 +69,7 @@ func handleConnection(conn net.Conn) {
 		return
 	}
 
-	response := routeRequest(request)
+	response := s.routeRequest(request)
 	if err := writeResponse(conn, response); err != nil {
 		fmt.Printf("Error writing response: %v\n", err)
 	}
@@ -113,7 +127,7 @@ func parseHTTPRequest(conn net.Conn) (*HTTPRequest, error) {
 	return request, nil
 }
 
-func routeRequest(req *HTTPRequest) *HTTPResponse {
+func (s *Server) routeRequest(req *HTTPRequest) *HTTPResponse {
 	fmt.Printf("Handling %s request for path: %s\n", req.Method, req.Path)
 
 	switch {
@@ -124,7 +138,7 @@ func routeRequest(req *HTTPRequest) *HTTPResponse {
 	case req.Path == "/user-agent":
 		return handleUserAgent(req)
 	case strings.HasPrefix(req.Path, "/files/"):
-		return handleGetFile(req.Path)
+		return s.handleGetFile(req.Path)
 	default:
 		return handleNotFound()
 	}
@@ -164,9 +178,9 @@ func handleUserAgent(req *HTTPRequest) *HTTPResponse {
 	}
 }
 
-func handleGetFile(path string) *HTTPResponse {
-	filePath := strings.TrimPrefix(path, "/files/")
-	if filePath == "" {
+func (s *Server) handleGetFile(path string) *HTTPResponse {
+	fileName := strings.TrimPrefix(path, "/files/")
+	if fileName == "" {
 		return &HTTPResponse{
 			StatusCode: 400,
 			Headers:    map[string]string{"Content-Type": "text/plain"},
@@ -174,12 +188,15 @@ func handleGetFile(path string) *HTTPResponse {
 		}
 	}
 
+	// Use filepath.Join to safely combine directory and filename
+	filePath := filepath.Join(s.directory, fileName)
+
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return &HTTPResponse{
 			StatusCode: 404,
 			Headers:    map[string]string{"Content-Type": "text/plain"},
-			Body:       fmt.Sprintf("File not found: %s", filePath),
+			Body:       fmt.Sprintf("File not found: %s", fileName),
 		}
 	}
 
