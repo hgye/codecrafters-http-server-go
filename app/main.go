@@ -73,6 +73,16 @@ func handleConnection(conn net.Conn) {
 			fmt.Println("Error writing response: ", err.Error())
 			return
 		}
+	} else if strings.HasPrefix(urlPath, "/echo/") {
+		// write 200 OK response with echo
+		echoMessage := strings.TrimPrefix(urlPath, "/echo/")
+		response := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(echoMessage), echoMessage)
+		_, err := conn.Write([]byte(response))
+		if err != nil {
+			fmt.Println("Error writing response: ", err.Error())
+			return
+		}
+		fmt.Println("Response sent for echo path:", urlPath)
 	} else {
 		// write 404 Not Found response
 		response := "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
