@@ -76,7 +76,7 @@ func handleConnection(conn net.Conn) {
 	} else if strings.HasPrefix(urlPath, "/echo/") {
 		// write 200 OK response with echo
 		echoMessage := strings.TrimPrefix(urlPath, "/echo/")
-		response := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(echoMessage), echoMessage)
+		response := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(echoMessage), echoMessage)
 		_, err := conn.Write([]byte(response))
 		if err != nil {
 			fmt.Println("Error writing response: ", err.Error())
