@@ -1,33 +1,43 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 )
 
-// Ensures gofmt doesn't remove the "net" and "os" imports above (feel free to remove this!)
-var _ = net.Listen
-var _ = os.Exit
+type HTTPRequest struct {
+	Method  string
+	Path    string
+	Headers map[string]string
+	Body    []byte
+}
+
+type HTTPResponse struct {
+	StatusCode int
+	Headers    map[string]string
+	Body       string
+}
 
 func main() {
-	// You can use print statements as follows for debugging, they'll be visible when running tests.
-	fmt.Println("Logs from your program will appear here!")
+	fmt.Println("Starting HTTP server on port 4221...")
 
-	// Uncomment this block to pass the first stage
-	//
-	l, err := net.Listen("tcp", "0.0.0.0:4221")
+	listener, err := net.Listen("tcp", "0.0.0.0:4221")
 	if err != nil {
-		fmt.Println("Failed to bind to port 4221")
+		fmt.Printf("Failed to bind to port 4221: %v\n", err)
 		os.Exit(1)
 	}
+	defer listener.Close()
 
 	for {
-		conn, err := l.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
-			fmt.Println("Error accepting connection: ", err.Error())
-			os.Exit(1)
+			fmt.Printf("Error accepting connection: %v\n", err)
+			continue
 		}
 
 		go handleConnection(conn)
@@ -36,83 +46,184 @@ func main() {
 
 func handleConnection(conn net.Conn) {
 	defer conn.Close()
-	fmt.Println("Connection established with", conn.RemoteAddr())
+	fmt.Printf("Connection established with %s\n", conn.RemoteAddr())
 
-	// read request,read full request from the connection
-	readBuffer := make([]byte, 1024)
-	var request []byte
-	for {
-		n, err := conn.Read(readBuffer)
-		if err != nil {
-			if err.Error() != "EOF" {
-				fmt.Println("Error reading request: ", err.Error())
-				return
-			}
-			if n == 0 {
-				break // No more data to read
-			}
-		}
-		fmt.Println("Received request:", string(readBuffer[:n]))
-		request = append(request, readBuffer[:n]...)
-		if n < len(readBuffer) {
-			break // Exit loop if we read less than the buffer size
-		}
-	}
-
-	urlPath, err := handleRequest(request)
+	request, err := parseHTTPRequest(conn)
 	if err != nil {
-		fmt.Println("Error handling request:", err.Error())
-		return // should write 500 Internal Server Error response
+		fmt.Printf("Error parsing request: %v\n", err)
+		writeErrorResponse(conn, 400, "Bad Request")
+		return
 	}
 
-	if urlPath == "/" {
-		// write 200 OK response
-		response := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
-		_, err := conn.Write([]byte(response))
-		if err != nil {
-			fmt.Println("Error writing response: ", err.Error())
-			return
-		}
-	} else if strings.HasPrefix(urlPath, "/echo/") {
-		// write 200 OK response with echo
-		echoMessage := strings.TrimPrefix(urlPath, "/echo/")
-		response := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(echoMessage), echoMessage)
-		_, err := conn.Write([]byte(response))
-		if err != nil {
-			fmt.Println("Error writing response: ", err.Error())
-			return
-		}
-		fmt.Println("Response sent for echo path:", urlPath)
-	} else {
-		// write 404 Not Found response
-		response := "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
-		_, err := conn.Write([]byte(response))
-		if err != nil {
-			fmt.Println("Error writing response: ", err.Error())
-			return
-		}
-		fmt.Println("Response sent for path:", urlPath)
+	response := routeRequest(request)
+	if err := writeResponse(conn, response); err != nil {
+		fmt.Printf("Error writing response: %v\n", err)
 	}
 }
 
-func handleRequest(request []byte) (string, error) {
-	// This function can be used to process the request further if needed.
-	// For now, it just prints the request.
-	fmt.Println("Handling request:", string(request))
-	// You can add more logic here to handle different types of requests.
-	// get first line of request then split it by space
-	requestLines := string(request)
-	firstLine := requestLines[:len(requestLines)-1] // Remove the last newline character
-	parts := strings.Split(firstLine, " ")
-	if len(parts) < 2 {
-		fmt.Println("Invalid request format")
-		return "", fmt.Errorf("invalid request format")
+func parseHTTPRequest(conn net.Conn) (*HTTPRequest, error) {
+	reader := bufio.NewReader(conn)
+
+	// Read request line
+	requestLine, _, err := reader.ReadLine()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read request line: %w", err)
 	}
-	fmt.Println("Request Method:", parts[0])
-	if parts[1] == "/" {
-		fmt.Println("Request Path: /")
-	} else {
-		fmt.Println("Request Path:", parts[1])
+
+	parts := strings.Split(string(requestLine), " ")
+	if len(parts) < 3 {
+		return nil, fmt.Errorf("invalid request line format")
 	}
-	return parts[1], nil
+
+	request := &HTTPRequest{
+		Method:  parts[0],
+		Path:    parts[1],
+		Headers: make(map[string]string),
+	}
+
+	// Read headers
+	for {
+		line, _, err := reader.ReadLine()
+		if err != nil {
+			return nil, fmt.Errorf("failed to read headers: %w", err)
+		}
+
+		if len(line) == 0 {
+			break // Empty line indicates end of headers
+		}
+
+		headerParts := strings.SplitN(string(line), ": ", 2)
+		if len(headerParts) == 2 {
+			request.Headers[headerParts[0]] = headerParts[1]
+		}
+	}
+
+	// Read body if Content-Length is present
+	if contentLengthStr, exists := request.Headers["Content-Length"]; exists {
+		contentLength, err := strconv.Atoi(contentLengthStr)
+		if err == nil && contentLength > 0 {
+			request.Body = make([]byte, contentLength)
+			_, err := io.ReadFull(reader, request.Body)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read body: %w", err)
+			}
+		}
+	}
+
+	return request, nil
+}
+
+func routeRequest(req *HTTPRequest) *HTTPResponse {
+	fmt.Printf("Handling %s request for path: %s\n", req.Method, req.Path)
+
+	switch {
+	case req.Path == "/":
+		return handleRoot()
+	case strings.HasPrefix(req.Path, "/echo/"):
+		return handleEcho(req.Path)
+	case req.Path == "/user-agent":
+		return handleUserAgent(req)
+	default:
+		return handleNotFound()
+	}
+}
+
+func handleRoot() *HTTPResponse {
+	return &HTTPResponse{
+		StatusCode: 200,
+		Headers:    map[string]string{},
+		Body:       "",
+	}
+}
+
+func handleEcho(path string) *HTTPResponse {
+	echoMessage := strings.TrimPrefix(path, "/echo/")
+	return &HTTPResponse{
+		StatusCode: 200,
+		Headers: map[string]string{
+			"Content-Type": "text/plain",
+		},
+		Body: echoMessage,
+	}
+}
+
+func handleUserAgent(req *HTTPRequest) *HTTPResponse {
+	userAgent := req.Headers["User-Agent"]
+	if userAgent == "" {
+		userAgent = "Unknown"
+	}
+
+	return &HTTPResponse{
+		StatusCode: 200,
+		Headers: map[string]string{
+			"Content-Type": "text/plain",
+		},
+		Body: userAgent,
+	}
+}
+
+func handleNotFound() *HTTPResponse {
+	return &HTTPResponse{
+		StatusCode: 404,
+		Headers:    map[string]string{},
+		Body:       "",
+	}
+}
+
+func writeResponse(conn net.Conn, resp *HTTPResponse) error {
+	statusText := getStatusText(resp.StatusCode)
+
+	// Write status line
+	if _, err := fmt.Fprintf(conn, "HTTP/1.1 %d %s\r\n", resp.StatusCode, statusText); err != nil {
+		return err
+	}
+
+	// Set Content-Length header
+	resp.Headers["Content-Length"] = strconv.Itoa(len(resp.Body))
+
+	// Write headers
+	for key, value := range resp.Headers {
+		if _, err := fmt.Fprintf(conn, "%s: %s\r\n", key, value); err != nil {
+			return err
+		}
+	}
+
+	// Write empty line to separate headers from body
+	if _, err := conn.Write([]byte("\r\n")); err != nil {
+		return err
+	}
+
+	// Write body
+	if resp.Body != "" {
+		if _, err := conn.Write([]byte(resp.Body)); err != nil {
+			return err
+		}
+	}
+
+	fmt.Printf("Response sent: %d %s\n", resp.StatusCode, statusText)
+	return nil
+}
+
+func writeErrorResponse(conn net.Conn, statusCode int, message string) {
+	resp := &HTTPResponse{
+		StatusCode: statusCode,
+		Headers:    map[string]string{"Content-Type": "text/plain"},
+		Body:       message,
+	}
+	writeResponse(conn, resp)
+}
+
+func getStatusText(statusCode int) string {
+	switch statusCode {
+	case 200:
+		return "OK"
+	case 400:
+		return "Bad Request"
+	case 404:
+		return "Not Found"
+	case 500:
+		return "Internal Server Error"
+	default:
+		return "Unknown"
+	}
 }
