@@ -123,6 +123,8 @@ func routeRequest(req *HTTPRequest) *HTTPResponse {
 		return handleEcho(req.Path)
 	case req.Path == "/user-agent":
 		return handleUserAgent(req)
+	case strings.HasPrefix(req.Path, "/files/"):
+		return handleGetFile(req.Path)
 	default:
 		return handleNotFound()
 	}
@@ -159,6 +161,35 @@ func handleUserAgent(req *HTTPRequest) *HTTPResponse {
 			"Content-Type": "text/plain",
 		},
 		Body: userAgent,
+	}
+}
+
+func handleGetFile(path string) *HTTPResponse {
+	filePath := strings.TrimPrefix(path, "/files/")
+	if filePath == "" {
+		return &HTTPResponse{
+			StatusCode: 400,
+			Headers:    map[string]string{"Content-Type": "text/plain"},
+			Body:       "File path cannot be empty",
+		}
+	}
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return &HTTPResponse{
+			StatusCode: 404,
+			Headers:    map[string]string{"Content-Type": "text/plain"},
+			Body:       fmt.Sprintf("File not found: %s", filePath),
+		}
+	}
+
+	return &HTTPResponse{
+		StatusCode: 200,
+		Headers: map[string]string{
+			"Content-Type":   "application/octet-stream",
+			"Content-Length": strconv.Itoa(len(data)),
+		},
+		Body: string(data),
 	}
 }
 
