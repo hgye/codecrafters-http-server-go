@@ -137,8 +137,10 @@ func (s *Server) routeRequest(req *HTTPRequest) *HTTPResponse {
 		return handleEcho(req.Path)
 	case req.Path == "/user-agent":
 		return handleUserAgent(req)
-	case strings.HasPrefix(req.Path, "/files/"):
+	case req.Method == "GET" && strings.HasPrefix(req.Path, "/files/"):
 		return s.handleGetFile(req.Path)
+	case req.Method == "POST" && strings.HasPrefix(req.Path, "/files/"):
+		return s.handleUploadFile(req)
 	default:
 		return handleNotFound()
 	}
@@ -210,6 +212,34 @@ func (s *Server) handleGetFile(path string) *HTTPResponse {
 	}
 }
 
+func (s *Server) handleUploadFile(req *HTTPRequest) *HTTPResponse {
+	fileName := strings.TrimPrefix(req.Path, "/files/")
+	if fileName == "" {
+		return &HTTPResponse{
+			StatusCode: 400,
+			Headers:    map[string]string{"Content-Type": "text/plain"},
+			Body:       "File path cannot be empty",
+		}
+	}
+
+	// Use filepath.Join to safely combine directory and filename
+	filePath := filepath.Join(s.directory, fileName)
+
+	if err := os.WriteFile(filePath, req.Body, 0644); err != nil {
+		return &HTTPResponse{
+			StatusCode: 500,
+			Headers:    map[string]string{"Content-Type": "text/plain"},
+			Body:       fmt.Sprintf("Failed to write file: %s", err),
+		}
+	}
+
+	return &HTTPResponse{
+		StatusCode: 201,
+		Headers:    map[string]string{},
+		Body:       "",
+	}
+}
+
 func handleNotFound() *HTTPResponse {
 	return &HTTPResponse{
 		StatusCode: 404,
@@ -265,6 +295,8 @@ func getStatusText(statusCode int) string {
 	switch statusCode {
 	case 200:
 		return "OK"
+	case 201:
+		return "Created"
 	case 400:
 		return "Bad Request"
 	case 404:
