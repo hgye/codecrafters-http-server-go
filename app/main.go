@@ -28,6 +28,10 @@ type Server struct {
 	directory string
 }
 
+type Client struct {
+	encoding string
+}
+
 func main() {
 	fmt.Println("Starting HTTP server on port 4221...")
 
@@ -62,20 +66,22 @@ func (s *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 	fmt.Printf("Connection established with %s\n", conn.RemoteAddr())
 
-	request, err := parseHTTPRequest(conn)
+	client := &Client{}
+
+	request, err := client.parseHTTPRequest(conn)
 	if err != nil {
 		fmt.Printf("Error parsing request: %v\n", err)
-		writeErrorResponse(conn, 400, "Bad Request")
+		client.writeErrorResponse(conn, 400, "Bad Request")
 		return
 	}
 
 	response := s.routeRequest(request)
-	if err := writeResponse(conn, response); err != nil {
+	if err := client.writeResponse(conn, response); err != nil {
 		fmt.Printf("Error writing response: %v\n", err)
 	}
 }
 
-func parseHTTPRequest(conn net.Conn) (*HTTPRequest, error) {
+func (c *Client) parseHTTPRequest(conn net.Conn) (*HTTPRequest, error) {
 	reader := bufio.NewReader(conn)
 
 	// Read request line
@@ -110,6 +116,12 @@ func parseHTTPRequest(conn net.Conn) (*HTTPRequest, error) {
 		if len(headerParts) == 2 {
 			request.Headers[headerParts[0]] = headerParts[1]
 		}
+	}
+
+	// get Content-Encoding header
+	contentEncoding, exists := request.Headers["Accept-Encoding"]
+	if exists {
+		c.encoding = contentEncoding
 	}
 
 	// Read body if Content-Length is present
@@ -248,7 +260,7 @@ func handleNotFound() *HTTPResponse {
 	}
 }
 
-func writeResponse(conn net.Conn, resp *HTTPResponse) error {
+func (c *Client) writeResponse(conn net.Conn, resp *HTTPResponse) error {
 	statusText := getStatusText(resp.StatusCode)
 
 	// Write status line
@@ -258,6 +270,12 @@ func writeResponse(conn net.Conn, resp *HTTPResponse) error {
 
 	// Set Content-Length header
 	resp.Headers["Content-Length"] = strconv.Itoa(len(resp.Body))
+
+	// fmt.Printf("client encoding is %s\n", c.encoding)
+
+	if c.encoding == "gzip" {
+		resp.Headers["Content-Encoding"] = "gzip"
+	}
 
 	// Write headers
 	for key, value := range resp.Headers {
@@ -282,13 +300,13 @@ func writeResponse(conn net.Conn, resp *HTTPResponse) error {
 	return nil
 }
 
-func writeErrorResponse(conn net.Conn, statusCode int, message string) {
+func (c *Client) writeErrorResponse(conn net.Conn, statusCode int, message string) {
 	resp := &HTTPResponse{
 		StatusCode: statusCode,
 		Headers:    map[string]string{"Content-Type": "text/plain"},
 		Body:       message,
 	}
-	writeResponse(conn, resp)
+	c.writeResponse(conn, resp)
 }
 
 func getStatusText(statusCode int) string {
