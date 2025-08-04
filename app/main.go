@@ -29,7 +29,7 @@ type Server struct {
 }
 
 type Client struct {
-	encoding string
+	encodings []string
 }
 
 func main() {
@@ -121,7 +121,7 @@ func (c *Client) parseHTTPRequest(conn net.Conn) (*HTTPRequest, error) {
 	// get Content-Encoding header
 	contentEncoding, exists := request.Headers["Accept-Encoding"]
 	if exists {
-		c.encoding = contentEncoding
+		c.encodings = strings.Split(contentEncoding, ",")
 	}
 
 	// Read body if Content-Length is present
@@ -273,8 +273,11 @@ func (c *Client) writeResponse(conn net.Conn, resp *HTTPResponse) error {
 
 	// fmt.Printf("client encoding is %s\n", c.encoding)
 
-	if c.encoding == "gzip" {
-		resp.Headers["Content-Encoding"] = "gzip"
+	for _, encoding := range c.encodings {
+		if strings.TrimSpace(encoding) == "gzip" {
+			resp.Headers["Content-Encoding"] = "gzip"
+			break
+		}
 	}
 
 	// Write headers
