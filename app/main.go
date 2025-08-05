@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"net"
@@ -21,7 +23,7 @@ type HTTPRequest struct {
 type HTTPResponse struct {
 	StatusCode int
 	Headers    map[string]string
-	Body       string
+	Body       []byte
 }
 
 type Server struct {
@@ -29,19 +31,13 @@ type Server struct {
 }
 
 type Client struct {
-	encodings []string
+	acceptedEncodings []string
 }
 
 func main() {
 	fmt.Println("Starting HTTP server on port 4221...")
 
-	var directory string
-	if len(os.Args) > 1 && os.Args[1] == "--directory" && len(os.Args) > 2 {
-		directory = os.Args[2]
-	} else {
-		directory = "." // default to current directory
-	}
-
+	directory := parseDirectoryArg()
 	server := &Server{directory: directory}
 
 	listener, err := net.Listen("tcp", "0.0.0.0:4221")
@@ -50,6 +46,8 @@ func main() {
 		os.Exit(1)
 	}
 	defer listener.Close()
+
+	fmt.Printf("Server listening on port 4221, serving files from: %s\n", directory)
 
 	for {
 		conn, err := listener.Accept()
@@ -62,12 +60,18 @@ func main() {
 	}
 }
 
+func parseDirectoryArg() string {
+	if len(os.Args) >= 3 && os.Args[1] == "--directory" {
+		return os.Args[2]
+	}
+	return "." // default to current directory
+}
+
 func (s *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 	fmt.Printf("Connection established with %s\n", conn.RemoteAddr())
 
 	client := &Client{}
-
 	request, err := client.parseHTTPRequest(conn)
 	if err != nil {
 		fmt.Printf("Error parsing request: %v\n", err)
@@ -76,6 +80,14 @@ func (s *Server) handleConnection(conn net.Conn) {
 	}
 
 	response := s.routeRequest(request)
+
+	// Apply compression if supported
+	if client.supportsGzip() && shouldCompress(response) {
+		if err := client.compressResponse(response); err != nil {
+			fmt.Printf("Error compressing response: %v\n", err)
+		}
+	}
+
 	if err := client.writeResponse(conn, response); err != nil {
 		fmt.Printf("Error writing response: %v\n", err)
 	}
@@ -114,14 +126,17 @@ func (c *Client) parseHTTPRequest(conn net.Conn) (*HTTPRequest, error) {
 
 		headerParts := strings.SplitN(string(line), ": ", 2)
 		if len(headerParts) == 2 {
-			request.Headers[headerParts[0]] = headerParts[1]
+			request.Headers[strings.TrimSpace(headerParts[0])] = strings.TrimSpace(headerParts[1])
 		}
 	}
 
-	// get Content-Encoding header
-	contentEncoding, exists := request.Headers["Accept-Encoding"]
-	if exists {
-		c.encodings = strings.Split(contentEncoding, ",")
+	// Parse Accept-Encoding header
+	if acceptEncoding, exists := request.Headers["Accept-Encoding"]; exists {
+		encodings := strings.Split(acceptEncoding, ",")
+		for i, encoding := range encodings {
+			encodings[i] = strings.TrimSpace(encoding)
+		}
+		c.acceptedEncodings = encodings
 	}
 
 	// Read body if Content-Length is present
@@ -144,40 +159,40 @@ func (s *Server) routeRequest(req *HTTPRequest) *HTTPResponse {
 
 	switch {
 	case req.Path == "/":
-		return handleRoot()
+		return s.handleRoot()
 	case strings.HasPrefix(req.Path, "/echo/"):
-		return handleEcho(req.Path)
+		return s.handleEcho(req.Path)
 	case req.Path == "/user-agent":
-		return handleUserAgent(req)
+		return s.handleUserAgent(req)
 	case req.Method == "GET" && strings.HasPrefix(req.Path, "/files/"):
 		return s.handleGetFile(req.Path)
 	case req.Method == "POST" && strings.HasPrefix(req.Path, "/files/"):
 		return s.handleUploadFile(req)
 	default:
-		return handleNotFound()
+		return s.handleNotFound()
 	}
 }
 
-func handleRoot() *HTTPResponse {
+func (s *Server) handleRoot() *HTTPResponse {
 	return &HTTPResponse{
 		StatusCode: 200,
-		Headers:    map[string]string{},
-		Body:       "",
+		Headers:    map[string]string{"Content-Type": "text/plain"},
+		Body:       []byte(""),
 	}
 }
 
-func handleEcho(path string) *HTTPResponse {
+func (s *Server) handleEcho(path string) *HTTPResponse {
 	echoMessage := strings.TrimPrefix(path, "/echo/")
 	return &HTTPResponse{
 		StatusCode: 200,
 		Headers: map[string]string{
 			"Content-Type": "text/plain",
 		},
-		Body: echoMessage,
+		Body: []byte(echoMessage),
 	}
 }
 
-func handleUserAgent(req *HTTPRequest) *HTTPResponse {
+func (s *Server) handleUserAgent(req *HTTPRequest) *HTTPResponse {
 	userAgent := req.Headers["User-Agent"]
 	if userAgent == "" {
 		userAgent = "Unknown"
@@ -188,7 +203,7 @@ func handleUserAgent(req *HTTPRequest) *HTTPResponse {
 		Headers: map[string]string{
 			"Content-Type": "text/plain",
 		},
-		Body: userAgent,
+		Body: []byte(userAgent),
 	}
 }
 
@@ -198,19 +213,26 @@ func (s *Server) handleGetFile(path string) *HTTPResponse {
 		return &HTTPResponse{
 			StatusCode: 400,
 			Headers:    map[string]string{"Content-Type": "text/plain"},
-			Body:       "File path cannot be empty",
+			Body:       []byte("File path cannot be empty"),
 		}
 	}
 
-	// Use filepath.Join to safely combine directory and filename
-	filePath := filepath.Join(s.directory, fileName)
+	// Security: prevent directory traversal
+	if strings.Contains(fileName, "..") {
+		return &HTTPResponse{
+			StatusCode: 400,
+			Headers:    map[string]string{"Content-Type": "text/plain"},
+			Body:       []byte("Invalid file path"),
+		}
+	}
 
+	filePath := filepath.Join(s.directory, fileName)
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return &HTTPResponse{
 			StatusCode: 404,
 			Headers:    map[string]string{"Content-Type": "text/plain"},
-			Body:       fmt.Sprintf("File not found: %s", fileName),
+			Body:       []byte(fmt.Sprintf("File not found: %s", fileName)),
 		}
 	}
 
@@ -220,7 +242,7 @@ func (s *Server) handleGetFile(path string) *HTTPResponse {
 			"Content-Type":   "application/octet-stream",
 			"Content-Length": strconv.Itoa(len(data)),
 		},
-		Body: string(data),
+		Body: data,
 	}
 }
 
@@ -230,34 +252,80 @@ func (s *Server) handleUploadFile(req *HTTPRequest) *HTTPResponse {
 		return &HTTPResponse{
 			StatusCode: 400,
 			Headers:    map[string]string{"Content-Type": "text/plain"},
-			Body:       "File path cannot be empty",
+			Body:       []byte("File path cannot be empty"),
 		}
 	}
 
-	// Use filepath.Join to safely combine directory and filename
-	filePath := filepath.Join(s.directory, fileName)
+	// Security: prevent directory traversal
+	if strings.Contains(fileName, "..") {
+		return &HTTPResponse{
+			StatusCode: 400,
+			Headers:    map[string]string{"Content-Type": "text/plain"},
+			Body:       []byte("Invalid file path"),
+		}
+	}
 
+	filePath := filepath.Join(s.directory, fileName)
 	if err := os.WriteFile(filePath, req.Body, 0644); err != nil {
 		return &HTTPResponse{
 			StatusCode: 500,
 			Headers:    map[string]string{"Content-Type": "text/plain"},
-			Body:       fmt.Sprintf("Failed to write file: %s", err),
+			Body:       []byte(fmt.Sprintf("Failed to write file: %s", err)),
 		}
 	}
 
 	return &HTTPResponse{
 		StatusCode: 201,
 		Headers:    map[string]string{},
-		Body:       "",
+		Body:       []byte(""),
 	}
 }
 
-func handleNotFound() *HTTPResponse {
+func (s *Server) handleNotFound() *HTTPResponse {
 	return &HTTPResponse{
 		StatusCode: 404,
-		Headers:    map[string]string{},
-		Body:       "",
+		Headers:    map[string]string{"Content-Type": "text/plain"},
+		Body:       []byte("Not Found"),
 	}
+}
+
+func (c *Client) supportsGzip() bool {
+	for _, encoding := range c.acceptedEncodings {
+		if encoding == "gzip" {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldCompress(resp *HTTPResponse) bool {
+	// Only compress text content and if body is not empty
+	contentType, exists := resp.Headers["Content-Type"]
+	if !exists {
+		return false
+	}
+
+	return len(resp.Body) > 0 &&
+		(strings.HasPrefix(contentType, "text/") ||
+			strings.HasPrefix(contentType, "application/json"))
+}
+
+func (c *Client) compressResponse(resp *HTTPResponse) error {
+	var buf bytes.Buffer
+	gzipWriter := gzip.NewWriter(&buf)
+
+	if _, err := gzipWriter.Write(resp.Body); err != nil {
+		return fmt.Errorf("failed to compress response: %w", err)
+	}
+
+	if err := gzipWriter.Close(); err != nil {
+		return fmt.Errorf("failed to close gzip writer: %w", err)
+	}
+
+	resp.Body = buf.Bytes()
+	resp.Headers["Content-Encoding"] = "gzip"
+
+	return nil
 }
 
 func (c *Client) writeResponse(conn net.Conn, resp *HTTPResponse) error {
@@ -270,15 +338,6 @@ func (c *Client) writeResponse(conn net.Conn, resp *HTTPResponse) error {
 
 	// Set Content-Length header
 	resp.Headers["Content-Length"] = strconv.Itoa(len(resp.Body))
-
-	// fmt.Printf("client encoding is %s\n", c.encoding)
-
-	for _, encoding := range c.encodings {
-		if strings.TrimSpace(encoding) == "gzip" {
-			resp.Headers["Content-Encoding"] = "gzip"
-			break
-		}
-	}
 
 	// Write headers
 	for key, value := range resp.Headers {
@@ -293,13 +352,14 @@ func (c *Client) writeResponse(conn net.Conn, resp *HTTPResponse) error {
 	}
 
 	// Write body
-	if resp.Body != "" {
-		if _, err := conn.Write([]byte(resp.Body)); err != nil {
+	if len(resp.Body) > 0 {
+		if _, err := conn.Write(resp.Body); err != nil {
 			return err
 		}
 	}
 
-	fmt.Printf("Response sent: %d %s\n", resp.StatusCode, statusText)
+	fmt.Printf("Response sent: %d %s (Content-Length: %d)\n",
+		resp.StatusCode, statusText, len(resp.Body))
 	return nil
 }
 
@@ -307,7 +367,7 @@ func (c *Client) writeErrorResponse(conn net.Conn, statusCode int, message strin
 	resp := &HTTPResponse{
 		StatusCode: statusCode,
 		Headers:    map[string]string{"Content-Type": "text/plain"},
-		Body:       message,
+		Body:       []byte(message),
 	}
 	c.writeResponse(conn, resp)
 }
