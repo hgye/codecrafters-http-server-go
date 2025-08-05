@@ -28,9 +28,11 @@ type HTTPResponse struct {
 
 type Server struct {
 	directory string
+	clients   []*Client
 }
 
 type Client struct {
+	addr              net.Addr
 	acceptedEncodings []string
 }
 
@@ -68,28 +70,45 @@ func parseDirectoryArg() string {
 }
 
 func (s *Server) handleConnection(conn net.Conn) {
-	defer conn.Close()
+	// defer conn.Close()
 	fmt.Printf("Connection established with %s\n", conn.RemoteAddr())
 
-	client := &Client{}
-	request, err := client.parseHTTPRequest(conn)
-	if err != nil {
-		fmt.Printf("Error parsing request: %v\n", err)
-		client.writeErrorResponse(conn, 400, "Bad Request")
-		return
-	}
-
-	response := s.routeRequest(request)
-
-	// Apply compression if supported
-	if client.supportsGzip() && shouldCompress(response) {
-		if err := client.compressResponse(response); err != nil {
-			fmt.Printf("Error compressing response: %v\n", err)
+	var client *Client
+	for _, c := range s.clients {
+		if c.addr == conn.RemoteAddr() {
+			fmt.Printf("Client %s already connected, reusing existing client\n", conn.RemoteAddr())
+			client = c
+			break
 		}
 	}
 
-	if err := client.writeResponse(conn, response); err != nil {
-		fmt.Printf("Error writing response: %v\n", err)
+	if client == nil {
+		client = &Client{
+			addr: conn.RemoteAddr(),
+		}
+	}
+
+	for {
+
+		request, err := client.parseHTTPRequest(conn)
+		if err != nil {
+			fmt.Printf("Error parsing request: %v\n", err)
+			client.writeErrorResponse(conn, 400, "Bad Request")
+			return
+		}
+
+		response := s.routeRequest(request)
+
+		// Apply compression if supported
+		if client.supportsGzip() && shouldCompress(response) {
+			if err := client.compressResponse(response); err != nil {
+				fmt.Printf("Error compressing response: %v\n", err)
+			}
+		}
+
+		if err := client.writeResponse(conn, response); err != nil {
+			fmt.Printf("Error writing response: %v\n", err)
+		}
 	}
 }
 
