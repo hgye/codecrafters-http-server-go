@@ -45,13 +45,13 @@ A high-performance HTTP server built in Go featuring persistent connections, gzi
                     │           │ parseHTTPRequest()         │               │
                     │           ▼                            │               │
                     │  ┌─────────────────────────────────────┼─────────────┐ │
-                    │  │            Channel System           │             │ │
+                    │  │            Direct Processing        │             │ │
                     │  │                                     │             │ │
-                    │  │  readChan  ──► ClientMessage ──► writeChan        │ │
-                    │  │     ▲              │                 │             │ │
-                    │  │     │              ▼                 ▼             │ │
-                    │  │  request      processRequest()    response         │ │
-                    │  │   parsing         (server)        writing          │ │
+                    │  │  parseRequest ──► routeRequest ──► writeChan      │ │
+                    │  │       │              │                 │           │ │
+                    │  │       ▼              ▼                 ▼           │ │
+                    │  │   validation     business logic    response        │ │
+                    │  │   + errors       + compression     queuing         │ │
                     │  │                                                    │ │
                     │  │  doneChan ──────► cleanup() ◄──── Connection       │ │
                     │  │     │               │               Close           │ │
@@ -72,18 +72,19 @@ A high-performance HTTP server built in Go featuring persistent connections, gzi
      ▲   │                                   │            └─────────────┘
      │   │                                   ▼                   │
      │   │              ┌─────────────────────────────────────────┼──────┐
-     │   │              │        Channel Communication            │      │
+     │   │              │        Direct Processing                │      │
      │   │              │                                         ▼      │
      │   │              │  ┌─────────────┐   ┌─────────────┐  ┌──────┐   │
-     │   │              │  │ClientMessage│──▶│   Server    │  │Error │   │
-     │   │              │  │   Queue     │   │ Processing  │  │ Resp │   │
+     │   │              │  │ routeRequest│──▶│   Server    │  │Error │   │
+     │   │              │  │  (direct)   │   │ Handlers    │  │ Resp │   │
      │   │              │  └─────────────┘   └─────────────┘  └──────┘   │
      │   │              │         │                 │           │       │
      │   │              │         ▼                 ▼           ▼       │
      │   │              │  ┌─────────────┐   ┌─────────────┐  ┌──────┐   │
-     │   │              │  │ responseChan│   │ Compression │  │ 400  │   │
-     │   │              │  │  (per req)  │   │   + Gzip    │  │ 413  │   │
-     │   │              │  └─────────────┘   └─────────────┘  └──────┘   │
+     │   │              │  │ Connection  │   │ Compression │  │ 400  │   │
+     │   │              │  │   Header    │   │   + Gzip    │  │ 413  │   │
+     │   │              │  │  Handling   │   └─────────────┘  └──────┘   │
+     │   │              │  └─────────────┘                              │
      │   │              └─────────────────────┼─────────────────────────┘
      │   │                                    ▼
      │   │              ┌──────────────┐    ┌─────────────┐
@@ -96,7 +97,7 @@ A high-performance HTTP server built in Go featuring persistent connections, gzi
      │              │      Response Writing                │
      │              │                                      │
      │              │  1. HTTP Status Line                 │
-     │              │  2. Headers (+ Connection: close)    │
+     │              │  2. Headers (+ Connection)           │
      │              │  3. Body                             │
      │              │  4. Connection Management            │
      │              └──────────────────────────────────────┘
@@ -128,23 +129,22 @@ A high-performance HTTP server built in Go featuring persistent connections, gzi
    ┌─────────────────────────────────────────────────────────────────────┐
    │ readLoop:                                                           │
    │   1. parseHTTPRequest() ──► validate protocol                      │
-   │   2. Handle parsing errors ──► immediate error response             │
+   │   2. Handle parsing errors ──► queue error response                 │
    │   3. Check request limits ──► 413 if too large                     │
-   │   4. Create responseChan ──► unique channel per request             │
-   │   5. Send ClientMessage ──► to server processing                    │
-   │   6. Wait for response ──► async via channels                       │
+   │   4. Call routeRequest() ──► direct server processing               │
+   │   5. Handle Connection header ──► respect client wishes             │
+   │   6. Apply compression ──► gzip if supported                        │
    │   7. Queue to writeChan ──► for response writing                    │
    └─────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
 3. Server Business Logic
    ┌─────────────────────────────────────────────────────────────────────┐
-   │ processRequest():                                                   │
+   │ routeRequest():                                                     │
    │   1. Route request ──► /echo, /files, /user-agent, etc.            │
    │   2. Generate response ──► business logic                           │
-   │   3. Check Connection header ──► add "Connection: close" if needed  │
-   │   4. Apply compression ──► gzip if supported                        │
-   │   5. Send response ──► back via responseChan                        │
+   │   3. Return HTTPResponse ──► with headers and body                  │
+   │   4. Error handling ──► proper status codes                        │
    └─────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
@@ -152,10 +152,11 @@ A high-performance HTTP server built in Go featuring persistent connections, gzi
    ┌─────────────────────────────────────────────────────────────────────┐
    │ writeLoop:                                                          │
    │   1. Read from writeChan ──► get response to write                  │
-   │   2. Format HTTP response ──► status, headers, body                 │
-   │   3. Write to TCP connection ──► send to client                     │
-   │   4. Check Connection header ──► if "close", trigger cleanup        │
-   │   5. cleanup() if needed ──► close doneChan, conn, remove client    │
+   │   2. Set Connection header ──► if not already set                   │
+   │   3. Format HTTP response ──► status, headers, body                 │
+   │   4. Write to TCP connection ──► send to client                     │
+   │   5. Check Connection header ──► if "close", trigger cleanup        │
+   │   6. cleanup() if needed ──► close doneChan, conn, remove client    │
    └─────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
@@ -230,9 +231,9 @@ app/
 • Client lifecycle management (handleConnection, removeClient)
 • Request routing and dispatching (routeRequest)
 • HTTP method handlers (GET/POST /files, /echo, /user-agent)
-• Request processing coordination (processRequest)
 • Security validation (directory traversal protection)
-• Response generation and compression decisions
+• Response generation with proper status codes
+• Thread-safe client management with sync.Map
 ```
 
 ### 3. client.go - Protocol & I/O Layer
@@ -244,7 +245,8 @@ app/
 • Response formatting and writing (writeResponse)
 • Connection lifecycle (doneChan coordination)
 • Gzip compression implementation
-• Error response generation (writeErrorResponse)
+• Safe error response queuing (queueErrorResponse)
+• Connection header management
 ```
 
 ## Data Structures
@@ -269,15 +271,13 @@ type HTTPResponse struct {
 ```go
 type Server struct {
     directory string                    // File serving directory
-    clients   map[string]*Client        // Active client connections
-    mutex     sync.RWMutex             // Thread-safe client management
+    clients   sync.Map                  // Thread-safe client management
 }
 
 type Client struct {
     conn              net.Conn          // Persistent TCP connection
     addr              string            // Client address for logging
     acceptedEncodings []string          // Supported compressions (gzip)
-    readChan          chan *HTTPRequest // Request queue (buffered: 10)
     writeChan         chan *HTTPResponse// Response queue (buffered: 10)
     doneChan          chan struct{}     // Shutdown coordination
     closed            bool              // Connection state flag
@@ -287,20 +287,17 @@ type Client struct {
 
 ### Message Passing
 ```go
-type ClientMessage struct {
-    Client   *Client                    // Source client reference
-    Request  *HTTPRequest               // Parsed HTTP request
-    Response chan *HTTPResponse         // Per-request response channel
-}
+// Simplified architecture - no intermediate message types needed
+// Direct processing: Request → routeRequest() → Response → writeChan
 ```
 
 ## Channel Architecture Benefits
 
-### 1. **Non-blocking Concurrent Processing**
+### 1. **Simplified Direct Processing**
 ```go
-// Multiple requests processed simultaneously per client
-readLoop:  Parse Req1 → Parse Req2 → Parse Req3 (concurrent)
-server:    Process Req1 → Process Req2 → Process Req3 (concurrent)
+// Streamlined request flow per client
+readLoop:  Parse Req1 → Route Req1 → Queue Resp1 (direct)
+readLoop:  Parse Req2 → Route Req2 → Queue Resp2 (direct)
 writeLoop: Write Resp1 → Write Resp2 → Write Resp3 (sequential)
 ```
 
@@ -312,19 +309,19 @@ cleanup() → close(doneChan) → {readLoop, writeLoop} exit gracefully
 
 ### 3. **Error Isolation & Recovery**
 ```go
-// Protocol errors handled at client level
-parseError → writeErrorResponse(400) → continue processing
+// Protocol errors handled safely at client level
+parseError → queueErrorResponse(400) → continue processing
 // Business errors handled at server level  
 fileNotFound → return 404 response → continue processing
 ```
 
 ### 4. **Scalability & Performance**
 ```go
-// Each client is independent
-Client1: readLoop + writeLoop + channels
-Client2: readLoop + writeLoop + channels  
-ClientN: readLoop + writeLoop + channels
-// No blocking between clients
+// Each client is independent with sync.Map for better concurrency
+Client1: readLoop + writeLoop + writeChan
+Client2: readLoop + writeLoop + writeChan  
+ClientN: readLoop + writeLoop + writeChan
+// No blocking between clients, better concurrent performance
 ```
 
 ## Protocol Features

@@ -12,74 +12,39 @@ import (
 
 type Server struct {
 	directory string
-	clients   map[string]*Client // Use map for faster lookup
-	mutex     sync.RWMutex       // Protect clients map
-}
-
-type ClientMessage struct {
-	Client   *Client
-	Request  *HTTPRequest
-	Response chan *HTTPResponse // Response channel for this specific request
+	clients   sync.Map // Use sync.Map for better concurrent performance
 }
 
 func NewServer(directory string) *Server {
 	return &Server{
 		directory: directory,
-		clients:   make(map[string]*Client),
 	}
 }
 
 func (s *Server) handleConnection(conn net.Conn) {
 	clientAddr := conn.RemoteAddr().String()
 
-	s.mutex.Lock()
-	client, exists := s.clients[clientAddr]
-	if !exists {
-		client = NewClient(conn)
-		s.clients[clientAddr] = client
-		fmt.Printf("New client connected: %s\n", clientAddr)
-
-		// Start client goroutines
-		go client.readLoop(s)
-		go client.writeLoop()
-	}
-	s.mutex.Unlock()
-
-	if exists {
+	// Check for existing client
+	if existingClient, ok := s.clients.Load(clientAddr); ok {
+		client := existingClient.(*Client)
 		fmt.Printf("Existing client reconnected: %s\n", clientAddr)
 		client.updateConnection(conn)
+		return
 	}
+
+	// Create new client
+	client := NewClient(conn)
+	s.clients.Store(clientAddr, client)
+	fmt.Printf("New client connected: %s\n", clientAddr)
+
+	// Start client goroutines
+	go client.readLoop(s)
+	go client.writeLoop()
 }
 
 func (s *Server) removeClient(clientAddr string) {
-	s.mutex.Lock()
-	delete(s.clients, clientAddr)
-	s.mutex.Unlock()
+	s.clients.Delete(clientAddr)
 	fmt.Printf("Client disconnected: %s\n", clientAddr)
-}
-
-func (s *Server) processRequest(clientMsg *ClientMessage) {
-	response := s.routeRequest(clientMsg.Request)
-
-	// Check if client requested connection close and add appropriate header
-	if connectionHeader, exists := clientMsg.Request.Headers["Connection"]; exists && strings.ToLower(connectionHeader) == "close" {
-		response.Headers["Connection"] = "close"
-	}
-
-	// Apply compression if supported
-	if clientMsg.Client.supportsGzip() && shouldCompress(response) {
-		if err := clientMsg.Client.compressResponse(response); err != nil {
-			fmt.Printf("Error compressing response: %v\n", err)
-		}
-	}
-
-	// Send response back through the response channel
-	select {
-	case clientMsg.Response <- response:
-		// Successfully sent
-	default:
-		fmt.Printf("Failed to send response - channel full\n")
-	}
 }
 
 func (s *Server) routeRequest(req *HTTPRequest) *HTTPResponse {

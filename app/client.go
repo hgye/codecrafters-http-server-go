@@ -16,7 +16,6 @@ type Client struct {
 	conn              net.Conn
 	addr              string
 	acceptedEncodings []string
-	readChan          chan *HTTPRequest
 	writeChan         chan *HTTPResponse
 	doneChan          chan struct{}
 	closed            bool
@@ -27,34 +26,27 @@ func NewClient(conn net.Conn) *Client {
 	return &Client{
 		conn:      conn,
 		addr:      conn.RemoteAddr().String(),
-		readChan:  make(chan *HTTPRequest, 10),
 		writeChan: make(chan *HTTPResponse, 10),
 		doneChan:  make(chan struct{}),
 	}
 }
 
 func (c *Client) updateConnection(conn net.Conn) {
-	if c.isClosed() {
-		conn.Close() // Close the new connection if client is already closed
-		return
-	}
 
+	// Lock and check closed directly
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-
-	// Double-check after acquiring lock
 	if c.closed {
 		conn.Close()
 		return
 	}
-
 	if c.conn != nil {
 		c.conn.Close()
 	}
 	c.conn = conn
 }
 
-// Read loop: continuously read requests from connection
+// Simplified read loop with direct processing
 func (c *Client) readLoop(server *Server) {
 	defer func() {
 		c.cleanup()
@@ -66,50 +58,40 @@ func (c *Client) readLoop(server *Server) {
 		case <-c.doneChan:
 			return
 		default:
-			// Quick check before heavy operations
-			if c.isClosed() {
-				return
-			}
-
 			request, err := c.parseHTTPRequest()
 			if err != nil {
 				if err == io.EOF {
 					fmt.Printf("Client %s disconnected\n", c.addr)
 				} else {
 					fmt.Printf("Error parsing request from %s: %v\n", c.addr, err)
-					// Send 400 Bad Request for parsing errors
-					c.writeErrorResponse(400, "Bad Request: Invalid HTTP format")
+					// Queue error response safely
+					c.queueErrorResponse(400, "Bad Request")
 				}
 				return
 			}
 
-			// Create response channel for this request
-			responseChan := make(chan *HTTPResponse, 1)
+			// Process request directly
+			response := server.routeRequest(request)
 
-			// Send to server for processing
-			clientMsg := &ClientMessage{
-				Client:   c,
-				Request:  request,
-				Response: responseChan,
+			// Handle Connection header from request
+			if connectionHeader, exists := request.Headers["Connection"]; exists && strings.ToLower(connectionHeader) == "close" {
+				response.Headers["Connection"] = "close"
 			}
 
-			// Process request (could be sent to a worker pool)
-			go server.processRequest(clientMsg)
-
-			// Wait for response and send to write channel
-			go func() {
-				select {
-				case response := <-responseChan:
-					select {
-					case c.writeChan <- response:
-						// Successfully queued for writing
-					case <-c.doneChan:
-						return // Client shutdown during queuing
-					}
-				case <-c.doneChan:
-					return // Client is shutting down
+			// Apply compression if supported
+			if c.supportsGzip() && shouldCompress(response) {
+				if err := c.compressResponse(response); err != nil {
+					fmt.Printf("Error compressing response: %v\n", err)
 				}
-			}()
+			}
+
+			// Queue response for writing
+			select {
+			case c.writeChan <- response:
+				// Successfully queued
+			case <-c.doneChan:
+				return
+			}
 		}
 	}
 }
@@ -168,8 +150,6 @@ func (c *Client) parseHTTPRequest() (*HTTPRequest, error) {
 
 	parts := strings.Split(string(requestLine), " ")
 	if len(parts) < 3 {
-		// Send 400 Bad Request for malformed request line
-		c.writeErrorResponse(400, "Bad Request: Invalid request line format")
 		return nil, fmt.Errorf("invalid request line format")
 	}
 
@@ -209,14 +189,12 @@ func (c *Client) parseHTTPRequest() (*HTTPRequest, error) {
 	if contentLengthStr, exists := request.Headers["Content-Length"]; exists {
 		contentLength, err := strconv.Atoi(contentLengthStr)
 		if err != nil {
-			c.writeErrorResponse(400, "Bad Request: Invalid Content-Length")
 			return nil, fmt.Errorf("invalid Content-Length: %w", err)
 		}
 
 		// Limit request body size (e.g., 10MB)
 		const maxBodySize = 10 * 1024 * 1024
 		if contentLength > maxBodySize {
-			c.writeErrorResponse(413, "Request Entity Too Large")
 			return nil, fmt.Errorf("request body too large: %d bytes", contentLength)
 		}
 
@@ -224,7 +202,6 @@ func (c *Client) parseHTTPRequest() (*HTTPRequest, error) {
 			request.Body = make([]byte, contentLength)
 			_, err := io.ReadFull(reader, request.Body)
 			if err != nil {
-				c.writeErrorResponse(400, "Bad Request: Failed to read request body")
 				return nil, fmt.Errorf("failed to read body: %w", err)
 			}
 		}
@@ -261,16 +238,23 @@ func (c *Client) compressResponse(resp *HTTPResponse) error {
 }
 
 func (c *Client) writeResponse(resp *HTTPResponse) error {
-	if c.isClosed() {
-		return fmt.Errorf("client is closed")
-	}
-
 	c.mutex.RLock()
+	closed := c.closed
 	conn := c.conn
 	c.mutex.RUnlock()
 
-	if conn == nil {
-		return fmt.Errorf("connection is nil")
+	if closed || conn == nil {
+		return fmt.Errorf("client connection unavailable")
+	}
+
+	// Ensure Connection header is always present
+	if _, exists := resp.Headers["Connection"]; !exists {
+		// Default behavior: close for errors, keep-alive for success
+		if resp.StatusCode >= 400 {
+			resp.Headers["Connection"] = "close"
+		} else {
+			resp.Headers["Connection"] = "keep-alive"
+		}
 	}
 
 	statusText := getStatusText(resp.StatusCode)
@@ -315,19 +299,20 @@ func (c *Client) writeResponse(resp *HTTPResponse) error {
 	return nil
 }
 
-func (c *Client) writeErrorResponse(statusCode int, message string) {
+// Safe error response queuing (replaces writeErrorResponse)
+func (c *Client) queueErrorResponse(statusCode int, message string) {
 	resp := &HTTPResponse{
 		StatusCode: statusCode,
 		Headers:    map[string]string{"Content-Type": "text/plain"},
 		Body:       []byte(message),
 	}
-	c.writeResponse(resp)
-}
 
-func (c *Client) isClosed() bool {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	return c.closed
+	select {
+	case c.writeChan <- resp:
+		// Successfully queued
+	case <-c.doneChan:
+		// Client shutting down
+	}
 }
 
 func getStatusText(statusCode int) string {
@@ -340,6 +325,8 @@ func getStatusText(statusCode int) string {
 		return "Bad Request"
 	case 404:
 		return "Not Found"
+	case 413:
+		return "Request Entity Too Large"
 	case 500:
 		return "Internal Server Error"
 	default:
