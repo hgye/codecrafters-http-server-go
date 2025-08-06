@@ -1,6 +1,6 @@
 # Go HTTP Server with Channel-Based Architecture
 
-A high-performance HTTP server built in Go featuring persistent connections, gzip compression, and a channel-based architecture for concurrent request handling.
+A high-performance HTTP server built in Go featuring persistent connections, gzip compression, and a channel-based architecture for concurrent request handling with proper connection lifecycle management.
 
 ## Features
 
@@ -8,8 +8,10 @@ A high-performance HTTP server built in Go featuring persistent connections, gzi
 - **Gzip Compression**: Automatic compression for text-based responses
 - **File Serving**: Static file serving with directory support
 - **Channel-Based Concurrency**: Async request/response handling using Go channels
-- **Security**: Directory traversal protection
-- **HTTP/1.1 Compliant**: Proper HTTP response formatting
+- **Security**: Directory traversal protection and request size limits
+- **HTTP/1.1 Compliant**: Proper HTTP response formatting with Connection: close support
+- **Graceful Shutdown**: Proper connection cleanup and resource management
+- **Error Recovery**: Client-side protocol error handling with immediate feedback
 
 ## Architecture Overview
 
@@ -17,316 +19,448 @@ A high-performance HTTP server built in Go featuring persistent connections, gzi
                     ┌─────────────────────────────────────────────────────────┐
                     │                      Server                             │
                     │  ┌─────────────────────────────────────────────────┐    │
-                    │  │              Client Manager                     │    │
-                    │  │         (map[string]*Client)                    │    │
+                    │  │           Client Manager                        │    │
+                    │  │      sync.Map[string]*Client                    │    │
+                    │  │    (Thread-safe client tracking)               │    │
                     │  └─────────────────────────────────────────────────┘    │
                     │                        │                                │
+                    │                        │ handleConnection()             │
+                    │                        ▼                                │
                     └────────────────────────┼────────────────────────────────┘
                                              │
                     ┌────────────────────────┼────────────────────────────────┐
-                    │                        │                                │
-                    │  ┌─────────────────────▼─────────────────────┐          │
-                    │  │              Client Instance               │          │
-                    │  │                                            │          │
-                    │  │  ┌─────────┐     ┌─────────┐              │          │
-                    │  │  │readLoop │     │writeLoop│              │          │
-                    │  │  │         │     │         │              │          │
-                    │  │  │    ┌────▼─────▼────┐    │              │          │
-                    │  │  │    │   net.Conn    │    │              │          │
-                    │  │  │    │ (persistent)  │    │              │          │
-                    │  │  │    └───────────────┘    │              │          │
-                    │  │  └─────────┘     └─────────┘              │          │
-                    │  │                                            │          │
-                    │  │  Channels:                                 │          │
-                    │  │  • readChan   chan *HTTPRequest           │          │
-                    │  │  • writeChan  chan *HTTPResponse          │          │
-                    │  │  • doneChan   chan struct{}               │          │
-                    │  └────────────────────────────────────────────┘          │
+                    │                   Client Instance                       │
+                    │                  (Persistent Connection)                │
+                    │                                                         │
+                    │  ┌─────────────┐              ┌─────────────┐          │
+                    │  │  readLoop   │              │ writeLoop   │          │
+                    │  │ (goroutine) │              │(goroutine)  │          │
+                    │  │             │              │             │          │
+                    │  │ ┌─────────┐ │              │ ┌─────────┐ │          │
+                    │  │ │ doneChan│ │              │ │ doneChan│ │          │
+                    │  │ │ listen  │ │              │ │ listen  │ │          │
+                    │  │ └─────────┘ │              │ └─────────┘ │          │
+                    │  └─────────────┘              └─────────────┘          │
+                    │           │                            ▲               │
+                    │           │ parseHTTPRequest()         │               │
+                    │           ▼                            │               │
+                    │  ┌─────────────────────────────────────┼─────────────┐ │
+                    │  │            Channel System           │             │ │
+                    │  │                                     │             │ │
+                    │  │  readChan  ──► ClientMessage ──► writeChan        │ │
+                    │  │     ▲              │                 │             │ │
+                    │  │     │              ▼                 ▼             │ │
+                    │  │  request      processRequest()    response         │ │
+                    │  │   parsing         (server)        writing          │ │
+                    │  │                                                    │ │
+                    │  │  doneChan ──────► cleanup() ◄──── Connection       │ │
+                    │  │     │               │               Close           │ │
+                    │  │     └─── graceful shutdown ─────────┘               │ │
+                    │  └─────────────────────────────────────────────────────┘ │
+                    │                                                         │
+                    │  net.Conn (persistent TCP connection)                   │
                     └─────────────────────────────────────────────────────────┘
 ```
 
-## Data Flow
+## Enhanced Data Flow
 
 ```
-┌─────────┐    ┌─────────────┐    ┌──────────────┐    ┌─────────────┐
-│ Browser │───▶│ TCP Socket  │───▶│   readLoop   │───▶│ Request     │
-│         │    │             │    │              │    │ Processing  │
-└─────────┘    └─────────────┘    └──────────────┘    └─────────────┘
-     ▲                                                        │
-     │                                                        ▼
-     │         ┌─────────────┐    ┌──────────────┐    ┌─────────────┐
-     └─────────│ TCP Socket  │◀───│  writeLoop   │◀───│  Response   │
-               │             │    │              │    │  Channel    │
-               └─────────────┘    └──────────────┘    └─────────────┘
+┌─────────────┐    ┌─────────────┐    ┌──────────────┐    ┌─────────────┐
+│   Browser   │───▶│ TCP Socket  │───▶│  readLoop    │───▶│ HTTP Parser │
+│   Client    │    │(persistent) │    │ (goroutine)  │    │   + Error   │
+└─────────────┘    └─────────────┘    └──────────────┘    │  Handling   │
+     ▲   │                                   │            └─────────────┘
+     │   │                                   ▼                   │
+     │   │              ┌─────────────────────────────────────────┼──────┐
+     │   │              │        Channel Communication            │      │
+     │   │              │                                         ▼      │
+     │   │              │  ┌─────────────┐   ┌─────────────┐  ┌──────┐   │
+     │   │              │  │ClientMessage│──▶│   Server    │  │Error │   │
+     │   │              │  │   Queue     │   │ Processing  │  │ Resp │   │
+     │   │              │  └─────────────┘   └─────────────┘  └──────┘   │
+     │   │              │         │                 │           │       │
+     │   │              │         ▼                 ▼           ▼       │
+     │   │              │  ┌─────────────┐   ┌─────────────┐  ┌──────┐   │
+     │   │              │  │ responseChan│   │ Compression │  │ 400  │   │
+     │   │              │  │  (per req)  │   │   + Gzip    │  │ 413  │   │
+     │   │              │  └─────────────┘   └─────────────┘  └──────┘   │
+     │   │              └─────────────────────┼─────────────────────────┘
+     │   │                                    ▼
+     │   │              ┌──────────────┐    ┌─────────────┐
+     │   └──────────────│  writeLoop   │◀───│ writeChan   │
+     │                  │ (goroutine)  │    │   Queue     │
+     │                  └──────────────┘    └─────────────┘
+     │                         │
+     │                         ▼
+     │              ┌──────────────────────────────────────┐
+     │              │      Response Writing                │
+     │              │                                      │
+     │              │  1. HTTP Status Line                 │
+     │              │  2. Headers (+ Connection: close)    │
+     │              │  3. Body                             │
+     │              │  4. Connection Management            │
+     │              └──────────────────────────────────────┘
+     │                         │
+     │                         ▼
+     │              ┌──────────────────────────────────────┐
+     │              │   Connection Lifecycle Check         │
+     │              │                                      │
+     │              │  if "Connection: close":             │
+     │              │    go cleanup()                      │
+     │              │    -> close(doneChan)                │
+     │              │    -> conn.Close()                   │
+     │              │    -> server.removeClient()          │
+     │              └──────────────────────────────────────┘
+     │                         │
+     └─────────────────────────┘
 ```
 
-## Detailed Flow Chart
+## Detailed Request/Response Flow
 
 ```
-┌─────────────┐
-│    main()   │
-│             │
-└──────┬──────┘
-       │
-       ▼
-┌─────────────┐
-│parseArgs()  │
-│&NewServer() │
-└──────┬──────┘
-       │
-       ▼
-┌─────────────┐       ┌─────────────┐
-│net.Listen() │       │   Accept    │
-│on :4221     │◀──────│  Loop       │
-└──────┬──────┘       └─────────────┘
-       │                     │
-       ▼                     │
-┌─────────────┐              │
-│Accept conn  │──────────────┘
-└──────┬──────┘
-       │
-       ▼
-┌─────────────┐
-│handleConn() │
-└──────┬──────┘
-       │
-       ▼
-┌─────────────┐    ┌─────────────┐
-│NewClient()  │    │   Client    │
-│             │───▶│  readLoop   │
-└─────────────┘    │ writeLoop   │
-                   └─────────────┘
-                          │
-                          ▼
-         ┌─────────────────────────────────────┐
-         │          Channel Flow               │
-         │                                     │
-         │  readLoop:                          │
-         │  1. parseHTTPRequest()              │
-         │  2. create responseChan             │
-         │  3. send ClientMessage              │
-         │  4. go processRequest()             │
-         │  5. wait for response               │
-         │  6. send to writeChan               │
-         │                                     │
-         │  writeLoop:                         │
-         │  1. read from writeChan             │
-         │  2. writeResponse()                 │
-         │  3. send to TCP socket              │
-         └─────────────────────────────────────┘
+1. Connection Establishment
+   ┌─────────────────────────────────────────────────────────────────────┐
+   │ TCP Accept → NewClient() → Start readLoop & writeLoop goroutines    │
+   └─────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+2. Request Processing Pipeline
+   ┌─────────────────────────────────────────────────────────────────────┐
+   │ readLoop:                                                           │
+   │   1. parseHTTPRequest() ──► validate protocol                      │
+   │   2. Handle parsing errors ──► immediate error response             │
+   │   3. Check request limits ──► 413 if too large                     │
+   │   4. Create responseChan ──► unique channel per request             │
+   │   5. Send ClientMessage ──► to server processing                    │
+   │   6. Wait for response ──► async via channels                       │
+   │   7. Queue to writeChan ──► for response writing                    │
+   └─────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+3. Server Business Logic
+   ┌─────────────────────────────────────────────────────────────────────┐
+   │ processRequest():                                                   │
+   │   1. Route request ──► /echo, /files, /user-agent, etc.            │
+   │   2. Generate response ──► business logic                           │
+   │   3. Check Connection header ──► add "Connection: close" if needed  │
+   │   4. Apply compression ──► gzip if supported                        │
+   │   5. Send response ──► back via responseChan                        │
+   └─────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+4. Response Writing & Cleanup
+   ┌─────────────────────────────────────────────────────────────────────┐
+   │ writeLoop:                                                          │
+   │   1. Read from writeChan ──► get response to write                  │
+   │   2. Format HTTP response ──► status, headers, body                 │
+   │   3. Write to TCP connection ──► send to client                     │
+   │   4. Check Connection header ──► if "close", trigger cleanup        │
+   │   5. cleanup() if needed ──► close doneChan, conn, remove client    │
+   └─────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+5. Graceful Shutdown (if Connection: close)
+   ┌─────────────────────────────────────────────────────────────────────┐
+   │ cleanup():                                                          │
+   │   1. Set c.closed = true ──► prevent new operations                 │
+   │   2. close(doneChan) ──► signal all goroutines                      │
+   │   3. conn.Close() ──► close TCP connection                          │
+   │   4. server.removeClient() ──► remove from server tracking          │
+   │   → readLoop and writeLoop exit gracefully                          │
+   └─────────────────────────────────────────────────────────────────────┘
 ```
 
-### Request Flow Steps
+## Connection Lifecycle Management
 
-1. **Connection Accept**: Server accepts new TCP connections on port 4221
-2. **Client Creation**: Creates Client instance with persistent connection
-3. **Goroutine Launch**: Starts `readLoop` and `writeLoop` goroutines
-4. **Request Parsing**: `readLoop` parses HTTP requests using `bufio.Reader`
-5. **Channel Communication**: Request sent via `ClientMessage` to server
-6. **Request Processing**: Server routes and processes requests asynchronously
-7. **Response Generation**: Creates HTTP response with proper headers
-8. **Gzip Compression**: Applies compression if client supports it
-9. **Response Writing**: `writeLoop` sends response back to client
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                      Connection States                                  │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│  NEW ──► ACTIVE ──► PROCESSING ──► RESPONDING ──► [CLOSING] ──► CLOSED  │
+│   │        │           │             │              │           │      │
+│   │        │           │             │              │           │      │
+│   ▼        ▼           ▼             ▼              ▼           ▼      │
+│                                                                         │
+│  Accept   Start       Parse        Generate        Write      Cleanup   │
+│  TCP      goroutines  requests     responses       responses  resources │
+│  conn     readLoop    validate     compress        format     close     │
+│           writeLoop   headers      apply logic     send       channels  │
+│                       check size   route paths     check      remove    │
+│                       error handle business        errors     client    │
+│                                                                         │
+│                    ┌─────────────────────────────────────────┐          │
+│                    │          Error Handling                 │          │
+│                    │                                         │          │
+│                    │  Protocol Errors (400) ──► immediate    │          │
+│                    │  Size Limits (413) ──► immediate        │          │
+│                    │  Parse Errors ──► error response        │          │
+│                    │  Connection Errors ──► cleanup          │          │
+│                    │  EOF ──► graceful disconnect            │          │
+│                    └─────────────────────────────────────────┘          │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
 
 ## File Structure
 
 ```
 app/
-├── main.go      # Server startup, argument parsing, main loop
-├── server.go    # Server struct, request routing, client management
-├── client.go    # Client connection management, read/write loops
-└── README.md    # This documentation
+├── main.go      # Server startup, argument parsing, shared utilities
+├── server.go    # Server struct, request routing, business logic
+├── client.go    # Client connection management, protocol handling
+└── README.md    # This comprehensive documentation
 ```
 
-## Core Components
+## Core Components Deep Dive
 
-### 1. main.go
-- **Purpose**: Entry point and server initialization
-- **Key Functions**:
-  - `main()`: Sets up listener and accepts connections
-  - `parseDirectoryArg()`: Parses command-line arguments
-  - `shouldCompress()`: Determines if response should be compressed
-  - `getStatusText()`: Maps status codes to text
+### 1. main.go - Server Foundation
+```go
+// Key responsibilities:
+• Server initialization and configuration
+• Command-line argument parsing (--directory)
+• TCP listener setup and connection acceptance
+• Shared utility functions (getStatusText, shouldCompress)
+• Process lifecycle management
+```
 
-### 2. server.go
-- **Purpose**: Server logic and request routing
-- **Key Components**:
-  - `Server` struct: Manages clients and directory configuration
-  - `handleConnection()`: Manages client lifecycle
-  - `processRequest()`: Routes and handles HTTP requests
-  - Route handlers: `handleRoot()`, `handleEcho()`, `handleGetFile()`, etc.
+### 2. server.go - Business Logic Layer
+```go
+// Key responsibilities:
+• Client lifecycle management (handleConnection, removeClient)
+• Request routing and dispatching (routeRequest)
+• HTTP method handlers (GET/POST /files, /echo, /user-agent)
+• Request processing coordination (processRequest)
+• Security validation (directory traversal protection)
+• Response generation and compression decisions
+```
 
-### 3. client.go
-- **Purpose**: Client connection management
-- **Key Components**:
-  - `Client` struct: Represents a persistent client connection
-  - `readLoop()`: Continuously reads requests from connection
-  - `writeLoop()`: Continuously writes responses to connection
-  - `parseHTTPRequest()`: Parses HTTP request format
-  - `writeResponse()`: Formats and sends HTTP responses
+### 3. client.go - Protocol & I/O Layer
+```go
+// Key responsibilities:
+• Persistent connection management (updateConnection, cleanup)
+• HTTP protocol parsing (parseHTTPRequest)
+• Request validation and error handling
+• Response formatting and writing (writeResponse)
+• Connection lifecycle (doneChan coordination)
+• Gzip compression implementation
+• Error response generation (writeErrorResponse)
+```
 
 ## Data Structures
 
-### Core Types
+### Core HTTP Types
 ```go
 type HTTPRequest struct {
-    Method  string
-    Path    string
-    Headers map[string]string
-    Body    []byte
+    Method  string                // GET, POST, etc.
+    Path    string                // /echo/hello, /files/test.txt
+    Headers map[string]string     // Accept-Encoding, Content-Length, etc.
+    Body    []byte                // Request body for POST requests
 }
 
 type HTTPResponse struct {
-    StatusCode int
-    Headers    map[string]string
-    Body       []byte
+    StatusCode int                // 200, 404, 500, etc.
+    Headers    map[string]string  // Content-Type, Content-Encoding, etc.
+    Body       []byte             // Response body (compressed if applicable)
 }
 ```
 
-### Server Management
+### Server Architecture
 ```go
 type Server struct {
-    directory string
-    clients   map[string]*Client
-    mutex     sync.RWMutex
+    directory string                    // File serving directory
+    clients   map[string]*Client        // Active client connections
+    mutex     sync.RWMutex             // Thread-safe client management
 }
 
 type Client struct {
-    conn              net.Conn
-    addr              string
-    acceptedEncodings []string
-    readChan          chan *HTTPRequest
-    writeChan         chan *HTTPResponse
-    doneChan          chan struct{}
-    closed            bool
-    mutex             sync.RWMutex
+    conn              net.Conn          // Persistent TCP connection
+    addr              string            // Client address for logging
+    acceptedEncodings []string          // Supported compressions (gzip)
+    readChan          chan *HTTPRequest // Request queue (buffered: 10)
+    writeChan         chan *HTTPResponse// Response queue (buffered: 10)
+    doneChan          chan struct{}     // Shutdown coordination
+    closed            bool              // Connection state flag
+    mutex             sync.RWMutex      // Thread-safe state access
 }
 ```
 
 ### Message Passing
 ```go
 type ClientMessage struct {
-    Client   *Client
-    Request  *HTTPRequest
-    Response chan *HTTPResponse
+    Client   *Client                    // Source client reference
+    Request  *HTTPRequest               // Parsed HTTP request
+    Response chan *HTTPResponse         // Per-request response channel
 }
 ```
 
 ## Channel Architecture Benefits
 
-### 1. **Non-blocking I/O**
-- Read and write operations happen in separate goroutines
-- No request blocks waiting for response to be written
-- Multiple requests can be processed simultaneously per client
-
-### 2. **Resource Management**
-- Proper connection cleanup with `doneChan`
-- Prevents goroutine leaks with proper shutdown
-- Thread-safe client management with `sync.RWMutex`
-
-### 3. **Scalability**
-- Each client connection is independent
-- Server can handle many concurrent clients
-- Buffered channels prevent memory issues
-
-### 4. **Error Handling**
-- EOF detection for graceful disconnection
-- Connection error recovery
-- Proper cleanup on client disconnect
-
-## Quick Start
-
-### Build and Run
-```bash
-# From the app directory
-go build -o ../http-server *.go
-
-# From the project root
-./http-server --directory /path/to/files
+### 1. **Non-blocking Concurrent Processing**
+```go
+// Multiple requests processed simultaneously per client
+readLoop:  Parse Req1 → Parse Req2 → Parse Req3 (concurrent)
+server:    Process Req1 → Process Req2 → Process Req3 (concurrent)
+writeLoop: Write Resp1 → Write Resp2 → Write Resp3 (sequential)
 ```
 
-### Run Directly
-```bash
-# From the app directory
-go run *.go --directory /path/to/files
+### 2. **Resource Management & Graceful Shutdown**
+```go
+// doneChan coordinates all goroutines
+cleanup() → close(doneChan) → {readLoop, writeLoop} exit gracefully
+```
+
+### 3. **Error Isolation & Recovery**
+```go
+// Protocol errors handled at client level
+parseError → writeErrorResponse(400) → continue processing
+// Business errors handled at server level  
+fileNotFound → return 404 response → continue processing
+```
+
+### 4. **Scalability & Performance**
+```go
+// Each client is independent
+Client1: readLoop + writeLoop + channels
+Client2: readLoop + writeLoop + channels  
+ClientN: readLoop + writeLoop + channels
+// No blocking between clients
+```
+
+## Protocol Features
+
+### Connection Management
+- **Persistent Connections**: HTTP/1.1 keep-alive by default
+- **Graceful Close**: `Connection: close` header support
+- **Resource Cleanup**: Automatic cleanup on disconnect
+- **Reconnection Handling**: Client address-based connection reuse
+
+### Compression Support
+```go
+// Automatic gzip compression
+Accept-Encoding: gzip → Content-Encoding: gzip (if text/* or application/json)
+```
+
+### Error Handling Hierarchy
+```go
+// Client Level (Protocol)
+400 Bad Request     → malformed HTTP
+413 Entity Too Large → request body > 10MB
+400 Bad Request     → invalid Content-Length
+
+// Server Level (Business Logic)  
+404 Not Found       → file doesn't exist
+400 Bad Request     → invalid file path
+500 Internal Error  → file write failure
 ```
 
 ## API Endpoints
 
-| Endpoint | Method | Description | Example |
-|----------|--------|-------------|---------|
-| `/` | GET | Health check | `curl http://localhost:4221/` |
-| `/echo/{message}` | GET | Echo message | `curl http://localhost:4221/echo/hello` |
-| `/user-agent` | GET | Return User-Agent | `curl http://localhost:4221/user-agent` |
-| `/files/{filename}` | GET | Serve files | `curl http://localhost:4221/files/test.txt` |
-| `/files/{filename}` | POST | Upload files | `curl -X POST -d "content" http://localhost:4221/files/upload.txt` |
+| Endpoint | Method | Description | Features |
+|----------|--------|-------------|----------|
+| `/` | GET | Health check | Basic connectivity test |
+| `/echo/{message}` | GET | Echo service | Message reflection, compression |
+| `/user-agent` | GET | User-Agent header | Client identification |
+| `/files/{filename}` | GET | File serving | Static content, security validation |
+| `/files/{filename}` | POST | File upload | Content persistence, size limits |
 
-## Testing
+## Configuration
+
+### Command Line Arguments
+```bash
+--directory <path>    # File serving directory (default: current directory)
+```
+
+### Built-in Limits
+```go
+const maxBodySize = 10 * 1024 * 1024  // 10MB request body limit
+const channelBuffer = 10              // Request/response queue size
+```
+
+## Testing Examples
 
 ### Basic Functionality
 ```bash
 # Health check
 curl -v http://localhost:4221/
 
-# Echo test
-curl http://localhost:4221/echo/test
+# Echo with compression
+curl -H "Accept-Encoding: gzip" http://localhost:4221/echo/hello
 
-# User agent
-curl http://localhost:4221/user-agent
-```
-
-### Compression Test
-```bash
-# Test gzip compression
-curl -H "Accept-Encoding: gzip" -v http://localhost:4221/echo/longtext
+# User agent detection
+curl -A "MyCustomAgent/1.0" http://localhost:4221/user-agent
 ```
 
 ### File Operations
 ```bash
-# Create a test file
-echo "Hello World" > /tmp/test.txt
-
-# Start server with directory
+# Start server with custom directory
 ./http-server --directory /tmp
 
 # Download file
 curl http://localhost:4221/files/test.txt
 
 # Upload file
-curl -X POST -d "New content" http://localhost:4221/files/upload.txt
+curl -X POST -d "Hello World" http://localhost:4221/files/upload.txt
+
+# Test file not found
+curl -v http://localhost:4221/files/nonexistent.txt
+```
+
+### Connection Management
+```bash
+# Test persistent connection
+curl -v http://localhost:4221/echo/test1
+curl -v http://localhost:4221/echo/test2  # Same connection
+
+# Test connection close
+curl -H "Connection: close" -v http://localhost:4221/echo/close
+```
+
+### Error Conditions
+```bash
+# Test malformed request (manual telnet)
+telnet localhost 4221
+> INVALID REQUEST LINE
+< HTTP/1.1 400 Bad Request
+
+# Test oversized request
+curl -X POST -d "$(head -c 11000000 /dev/zero)" http://localhost:4221/files/large
+< HTTP/1.1 413 Request Entity Too Large
 ```
 
 ## Performance Characteristics
 
-- **Concurrent Connections**: Supports multiple simultaneous clients
-- **Persistent Connections**: Reduces TCP handshake overhead
-- **Memory Efficient**: Buffered channels with reasonable limits
+- **Concurrent Clients**: Unlimited (memory permitting)
+- **Requests per Client**: Concurrent processing via channels
+- **Memory Efficiency**: Buffered channels with size limits
 - **CPU Optimized**: Minimal goroutine overhead per connection
 - **Network Optimized**: `bufio.Reader` reduces system calls
+- **Resource Management**: Automatic cleanup prevents leaks
 
 ## Security Features
 
-- **Directory Traversal Protection**: Prevents `../` path attacks
-- **Input Validation**: Proper HTTP request validation
+- **Directory Traversal Protection**: Blocks `../` path attacks
+- **Request Size Limits**: 10MB body size limit
+- **Input Validation**: HTTP protocol compliance checking
 - **Resource Limits**: Buffered channels prevent memory exhaustion
 - **Connection Management**: Proper cleanup prevents resource leaks
+- **Error Boundaries**: Client errors don't affect other clients
 
-## Development Notes
+## Development & Extension
 
 ### Adding New Endpoints
 1. Add route pattern in `server.go` `routeRequest()`
 2. Create handler function following existing patterns
 3. Return properly formatted `HTTPResponse`
 
-### Debugging Tips
-- Check server logs for connection events
-- Use `curl -v` for detailed HTTP debugging
-- Monitor goroutine count for resource leaks
-- Test with multiple concurrent connections
+### Error Handling Guidelines
+- **Protocol errors**: Handle in `client.go` with immediate response
+- **Business errors**: Handle in `server.go` with proper HTTP status
+- **Always use proper HTTP status codes**
 
-### Common Issues
-- **"Connection refused"**: Server not running on port 4221
-- **"File not found"**: Check directory argument and file permissions
-- **"Panic: close of closed channel"**: Race condition in client cleanup (handled with `closed` flag)
+### Performance Tuning
+- Adjust channel buffer sizes for different workloads
+- Modify request size limits based on requirements
+- Add connection pooling for high-concurrency scenarios
 
-This architecture provides a solid foundation for a production-ready HTTP server with excellent concurrency characteristics and proper resource management.
+This architecture provides a robust foundation for a production-ready HTTP server with excellent concurrency characteristics, proper resource management, and comprehensive error handling.

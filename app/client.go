@@ -34,11 +34,17 @@ func NewClient(conn net.Conn) *Client {
 }
 
 func (c *Client) updateConnection(conn net.Conn) {
+	if c.isClosed() {
+		conn.Close() // Close the new connection if client is already closed
+		return
+	}
+
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
+	// Double-check after acquiring lock
 	if c.closed {
-		conn.Close() // Close the new connection if client is already closed
+		conn.Close()
 		return
 	}
 
@@ -60,20 +66,19 @@ func (c *Client) readLoop(server *Server) {
 		case <-c.doneChan:
 			return
 		default:
-			c.mutex.RLock()
-			conn := c.conn
-			c.mutex.RUnlock()
-
-			if conn == nil {
+			// Quick check before heavy operations
+			if c.isClosed() {
 				return
 			}
 
-			request, err := c.parseHTTPRequest(conn)
+			request, err := c.parseHTTPRequest()
 			if err != nil {
 				if err == io.EOF {
 					fmt.Printf("Client %s disconnected\n", c.addr)
 				} else {
 					fmt.Printf("Error parsing request from %s: %v\n", c.addr, err)
+					// Send 400 Bad Request for parsing errors
+					c.writeErrorResponse(400, "Bad Request: Invalid HTTP format")
 				}
 				return
 			}
@@ -99,10 +104,10 @@ func (c *Client) readLoop(server *Server) {
 					case c.writeChan <- response:
 						// Successfully queued for writing
 					case <-c.doneChan:
-						return
+						return // Client shutdown during queuing
 					}
 				case <-c.doneChan:
-					return
+					return // Client is shutting down
 				}
 			}()
 		}
@@ -116,15 +121,7 @@ func (c *Client) writeLoop() {
 	for {
 		select {
 		case response := <-c.writeChan:
-			c.mutex.RLock()
-			conn := c.conn
-			c.mutex.RUnlock()
-
-			if conn == nil {
-				return
-			}
-
-			if err := c.writeResponse(conn, response); err != nil {
+			if err := c.writeResponse(response); err != nil {
 				fmt.Printf("Error writing response to %s: %v\n", c.addr, err)
 				return
 			}
@@ -152,17 +149,27 @@ func (c *Client) cleanup() {
 	}
 }
 
-func (c *Client) parseHTTPRequest(conn net.Conn) (*HTTPRequest, error) {
+func (c *Client) parseHTTPRequest() (*HTTPRequest, error) {
+	c.mutex.RLock()
+	conn := c.conn
+	c.mutex.RUnlock()
+
+	if conn == nil {
+		return nil, fmt.Errorf("connection is nil")
+	}
+
 	reader := bufio.NewReader(conn)
 
 	// Read request line
 	requestLine, _, err := reader.ReadLine()
 	if err != nil {
-		return nil, fmt.Errorf("failed to read request line: %w", err)
+		return nil, err
 	}
 
 	parts := strings.Split(string(requestLine), " ")
 	if len(parts) < 3 {
+		// Send 400 Bad Request for malformed request line
+		c.writeErrorResponse(400, "Bad Request: Invalid request line format")
 		return nil, fmt.Errorf("invalid request line format")
 	}
 
@@ -201,10 +208,23 @@ func (c *Client) parseHTTPRequest(conn net.Conn) (*HTTPRequest, error) {
 	// Read body if Content-Length is present
 	if contentLengthStr, exists := request.Headers["Content-Length"]; exists {
 		contentLength, err := strconv.Atoi(contentLengthStr)
-		if err == nil && contentLength > 0 {
+		if err != nil {
+			c.writeErrorResponse(400, "Bad Request: Invalid Content-Length")
+			return nil, fmt.Errorf("invalid Content-Length: %w", err)
+		}
+
+		// Limit request body size (e.g., 10MB)
+		const maxBodySize = 10 * 1024 * 1024
+		if contentLength > maxBodySize {
+			c.writeErrorResponse(413, "Request Entity Too Large")
+			return nil, fmt.Errorf("request body too large: %d bytes", contentLength)
+		}
+
+		if contentLength > 0 {
 			request.Body = make([]byte, contentLength)
 			_, err := io.ReadFull(reader, request.Body)
 			if err != nil {
+				c.writeErrorResponse(400, "Bad Request: Failed to read request body")
 				return nil, fmt.Errorf("failed to read body: %w", err)
 			}
 		}
@@ -240,7 +260,19 @@ func (c *Client) compressResponse(resp *HTTPResponse) error {
 	return nil
 }
 
-func (c *Client) writeResponse(conn net.Conn, resp *HTTPResponse) error {
+func (c *Client) writeResponse(resp *HTTPResponse) error {
+	if c.isClosed() {
+		return fmt.Errorf("client is closed")
+	}
+
+	c.mutex.RLock()
+	conn := c.conn
+	c.mutex.RUnlock()
+
+	if conn == nil {
+		return fmt.Errorf("connection is nil")
+	}
+
 	statusText := getStatusText(resp.StatusCode)
 
 	// Write status line
@@ -272,16 +304,24 @@ func (c *Client) writeResponse(conn net.Conn, resp *HTTPResponse) error {
 
 	fmt.Printf("Response sent: %d %s (Content-Length: %d)\n",
 		resp.StatusCode, statusText, len(resp.Body))
+
+	// Check if this response should close the connection
+	if connectionHeader, exists := resp.Headers["Connection"]; exists && strings.ToLower(connectionHeader) == "close" {
+		fmt.Printf("Closing connection to %s as requested\n", c.addr)
+		// Signal done channel to close connection gracefully
+		go c.cleanup()
+	}
+
 	return nil
 }
 
-func (c *Client) writeErrorResponse(conn net.Conn, statusCode int, message string) {
+func (c *Client) writeErrorResponse(statusCode int, message string) {
 	resp := &HTTPResponse{
 		StatusCode: statusCode,
 		Headers:    map[string]string{"Content-Type": "text/plain"},
 		Body:       []byte(message),
 	}
-	c.writeResponse(conn, resp)
+	c.writeResponse(resp)
 }
 
 func (c *Client) isClosed() bool {

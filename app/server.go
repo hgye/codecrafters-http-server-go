@@ -61,6 +61,11 @@ func (s *Server) removeClient(clientAddr string) {
 func (s *Server) processRequest(clientMsg *ClientMessage) {
 	response := s.routeRequest(clientMsg.Request)
 
+	// Check if client requested connection close and add appropriate header
+	if connectionHeader, exists := clientMsg.Request.Headers["Connection"]; exists && strings.ToLower(connectionHeader) == "close" {
+		response.Headers["Connection"] = "close"
+	}
+
 	// Apply compression if supported
 	if clientMsg.Client.supportsGzip() && shouldCompress(response) {
 		if err := clientMsg.Client.compressResponse(response); err != nil {
